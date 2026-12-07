@@ -17,6 +17,7 @@ export class MediaSegmentInfo {
     syncPoints: any[];
     firstSample: any;
     lastSample: any;
+    samples: any[];
     appendSyncPoint(sampleInfo: any): void;
 }
 export class IDRSampleList {
@@ -38,6 +39,6 @@ export class MediaSegmentInfoList {
     _searchNearestSegmentAfter(originalBeginDts: any): number;
     append(mediaSegmentInfo: any): void;
     getLastSegmentBefore(originalBeginDts: any): any;
-    getLastSampleBefore(originalBeginDts: any): any;
+    getLastSampleBefore(dts: any): any;
     getLastSyncPointBefore(originalBeginDts: any): any;
 }

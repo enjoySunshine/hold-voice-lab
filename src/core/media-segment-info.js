@@ -44,6 +44,7 @@ export class MediaSegmentInfo {
         this.syncPoints = [];     // SampleInfo[n], for video IDR frames only
         this.firstSample = null;  // SampleInfo
         this.lastSample = null;   // SampleInfo
+        this.samples = [];        // SampleInfo[n], every frame in the segment in mdat order
     }
 
     appendSyncPoint(sampleInfo) {  // also called Random Access Point
@@ -204,13 +205,42 @@ export class MediaSegmentInfoList {
         }
     }
 
-    getLastSampleBefore(originalBeginDts) {
-        const segment = this.getLastSegmentBefore(originalBeginDts);
-        if (segment != null) {
-            return segment.lastSample;
-        } else {
-            return null;
+    // Ask the list for the frame that lives at timeline time `dts` (milliseconds
+    // on the output decode timeline). Samples are stored in mdat order with their
+    // decode timestamps, so the answer is the last frame whose dts is not after
+    // `dts`; a frame at dts covers [dts, dts + duration), hence the frame that
+    // covers the queried millisecond is returned as well.
+    getLastSampleBefore(dts) {
+        const list = this._list;
+        let result = null;
+
+        for (let segmentIdx = 0; segmentIdx < list.length; segmentIdx++) {
+            const segment = list[segmentIdx];
+            let samples = segment.samples;
+            if (samples == null || samples.length === 0) {
+                // Segments recorded before per-sample tracking only keep the ends.
+                samples = [];
+                if (segment.firstSample != null) {
+                    samples.push(segment.firstSample);
+                }
+                if (segment.lastSample != null && segment.lastSample !== segment.firstSample) {
+                    samples.push(segment.lastSample);
+                }
+            }
+
+            for (let sampleIdx = 0; sampleIdx < samples.length; sampleIdx++) {
+                const sample = samples[sampleIdx];
+                if (sample.dts <= dts) {
+                    result = sample;
+                } else {
+                    // Samples within a segment are ordered by dts; later segments
+                    // start even later on the timeline.
+                    return result;
+                }
+            }
         }
+
+        return result;
     }
 
     getLastSyncPointBefore(originalBeginDts) {

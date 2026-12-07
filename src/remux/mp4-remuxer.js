@@ -328,7 +328,8 @@ class MP4Remuxer {
                     }
                 }
             } else {
-                const lastSample = this._audioSegmentInfoList.getLastSampleBefore(firstSampleOriginalDts);
+                const lastSegment = this._audioSegmentInfoList.getLastSegmentBefore(firstSampleOriginalDts);
+                const lastSample = lastSegment != null ? lastSegment.lastSample : null;
                 if (lastSample != null) {
                     let distance = (firstSampleOriginalDts - (lastSample.originalDts + lastSample.duration));
                     if (distance <= 3) {
@@ -391,7 +392,14 @@ class MP4Remuxer {
                     continue;
                 }
                 else if (dtsCorrection >= maxAudioFramesDrift * refSampleDuration && this._fillAudioTimestampGap) {
-                    // Silent frame generation, if large timestamp gap detected && config.fixAudioTimestampGap
+                    // Silent frame generation, if large timestamp gap detected && config.fixAudioTimestampGap.
+                    // The gap is the hole between the expected next reference-grid
+                    // position (curRefDts, right after the previous timeline) and
+                    // this late sample's own decode time. The silent frames must
+                    // occupy that hole BEFORE the late frame, and the late frame
+                    // keeps its own timestamp instead of being pulled to the gap
+                    // start (which would make the voice play too early and push
+                    // the silence after it).
                     needFillSilentFrames = true;
                     // We need to insert silent frames to fill timestamp gap
                     const frameCount = Math.floor(dtsCorrection / refSampleDuration);
@@ -399,10 +407,6 @@ class MP4Remuxer {
                         'Silent frames will be generated to avoid unsync.\n' +
                         `originalDts: ${originalDts} ms, curRefDts: ${curRefDts} ms, ` +
                         `dtsCorrection: ${Math.round(dtsCorrection)} ms, generate: ${frameCount} frames`);
-
-
-                    dts = Math.floor(curRefDts);
-                    sampleDuration = Math.floor(curRefDts + refSampleDuration) - dts;
 
                     let silentUnit = AAC.getSilentFrame(this._audioMeta.originalCodec, this._audioMeta.channelCount);
                     if (silentUnit == null) {
@@ -413,18 +417,21 @@ class MP4Remuxer {
                     }
                     silentFrames = [];
 
+                    // Walk the reference-duration grid from the current timeline
+                    // position. The first silent frame starts at floor(curRefDts),
+                    // so the segment begins exactly where the previous one ended.
+                    let fillPosition = curRefDts;
                     for (let j = 0; j < frameCount; j++) {
-                        curRefDts = curRefDts + refSampleDuration;
-                        const intDts = Math.floor(curRefDts);  // change to integer
-                        const intDuration = Math.floor(curRefDts + refSampleDuration) - intDts;
+                        const intDts = Math.floor(fillPosition);  // change to integer
+                        const intDuration = Math.floor(fillPosition + refSampleDuration) - intDts;
                         const frame = {
                             dts: intDts,
                             pts: intDts,
                             cts: 0,
                             unit: silentUnit,
                             size: silentUnit.byteLength,
-                            duration: intDuration,  // wait for next sample
-                            originalDts: originalDts,
+                            duration: intDuration,  // reaches the next grid tick
+                            originalDts: intDts,
                             flags: {
                                 isLeading: 0,
                                 dependsOn: 1,
@@ -435,9 +442,28 @@ class MP4Remuxer {
                         silentFrames.push(frame);
                         mdatBytes += frame.size;
 
+                        fillPosition = fillPosition + refSampleDuration;
                     }
 
-                    this._audioNextDts = curRefDts + refSampleDuration;
+                    // The late sample stays at its own decode timestamp and gets
+                    // the reference-grid duration quantized from that timestamp.
+                    dts = Math.floor(originalDts);
+                    sampleDuration = Math.floor(originalDts + refSampleDuration) - dts;
+
+                    // Floor quantization of the grid can leave a small residual
+                    // between the last generated silent frame and the late
+                    // sample. Lengthen the last silent frame so the fragment's
+                    // sample durations form one contiguous timeline and the late
+                    // frame is muxed at exactly its own decode time.
+                    if (silentFrames.length > 0) {
+                        const lastSilentFrame = silentFrames[silentFrames.length - 1];
+                        const bridgeDuration = dts - lastSilentFrame.dts;
+                        if (bridgeDuration > 0) {
+                            lastSilentFrame.duration = bridgeDuration;
+                        }
+                    }
+
+                    this._audioNextDts = dts + sampleDuration;
 
                 } else {
 
@@ -471,10 +497,7 @@ class MP4Remuxer {
                 this._audioNextDts = dts + sampleDuration;
             }
 
-            if (firstDts === -1) {
-                firstDts = dts;
-            }
-            mp4Samples.push({
+            const mp4Sample = {
                 dts: dts,
                 pts: dts,
                 cts: 0,
@@ -488,10 +511,22 @@ class MP4Remuxer {
                     isDependedOn: 0,
                     hasRedundancy: 0
                 }
-            });
+            };
 
             if (needFillSilentFrames) {
+                // The generated silent frames fill the hole ahead of this late
+                // sample, so they must be emitted first — both in mp4Samples
+                // (segment info / moof order) and in the mdat byte stream.
+                if (firstDts === -1) {
+                    firstDts = silentFrames[0].dts;
+                }
                 mp4Samples.push.apply(mp4Samples, silentFrames);
+                mp4Samples.push(mp4Sample);
+            } else {
+                if (firstDts === -1) {
+                    firstDts = dts;
+                }
+                mp4Samples.push(mp4Sample);
             }
         }
 
@@ -537,16 +572,18 @@ class MP4Remuxer {
         info.endPts = lastDts;
         info.originalBeginDts = mp4Samples[0].originalDts;
         info.originalEndDts = latest.originalDts + latest.duration;
-        info.firstSample = new SampleInfo(mp4Samples[0].dts,
-                                          mp4Samples[0].pts,
-                                          mp4Samples[0].duration,
-                                          mp4Samples[0].originalDts,
-                                          false);
-        info.lastSample = new SampleInfo(latest.dts,
-                                         latest.pts,
-                                         latest.duration,
-                                         latest.originalDts,
-                                         false);
+        // Keep one SampleInfo per muxed frame, in mdat order, so the segment
+        // list can answer a millisecond query with exactly the frame (and byte
+        // range) that covers that time on the output timeline.
+        info.samples = mp4Samples.map((mp4Sample) => {
+            return new SampleInfo(mp4Sample.dts,
+                                 mp4Sample.pts,
+                                 mp4Sample.duration,
+                                 mp4Sample.originalDts,
+                                 false);
+        });
+        info.firstSample = info.samples[0];
+        info.lastSample = info.samples[info.samples.length - 1];
         if (!this._isLive) {
             this._audioSegmentInfoList.append(info);
         }
@@ -641,7 +678,8 @@ class MP4Remuxer {
             if (this._videoSegmentInfoList.isEmpty()) {
                 dtsCorrection = 0;
             } else {
-                const lastSample = this._videoSegmentInfoList.getLastSampleBefore(firstSampleOriginalDts);
+                const lastSegment = this._videoSegmentInfoList.getLastSegmentBefore(firstSampleOriginalDts);
+                const lastSample = lastSegment != null ? lastSegment.lastSample : null;
                 if (lastSample != null) {
                     let distance = (firstSampleOriginalDts - (lastSample.originalDts + lastSample.duration));
                     if (distance <= 3) {
@@ -749,16 +787,15 @@ class MP4Remuxer {
         info.endPts = lastPts;
         info.originalBeginDts = mp4Samples[0].originalDts;
         info.originalEndDts = latest.originalDts + latest.duration;
-        info.firstSample = new SampleInfo(mp4Samples[0].dts,
-                                          mp4Samples[0].pts,
-                                          mp4Samples[0].duration,
-                                          mp4Samples[0].originalDts,
-                                          mp4Samples[0].isKeyframe);
-        info.lastSample = new SampleInfo(latest.dts,
-                                         latest.pts,
-                                         latest.duration,
-                                         latest.originalDts,
-                                         latest.isKeyframe);
+        info.samples = mp4Samples.map((mp4Sample) => {
+            return new SampleInfo(mp4Sample.dts,
+                                 mp4Sample.pts,
+                                 mp4Sample.duration,
+                                 mp4Sample.originalDts,
+                                 mp4Sample.isKeyframe);
+        });
+        info.firstSample = info.samples[0];
+        info.lastSample = info.samples[info.samples.length - 1];
         if (!this._isLive) {
             this._videoSegmentInfoList.append(info);
         }
